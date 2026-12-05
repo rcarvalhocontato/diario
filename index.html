@@ -56,40 +56,49 @@ function totals(rows){const sum=k=>rows.reduce((v,r)=>v+r[k],0),dates=new Set(ro
 if(dates.size===1)rate=rateOf(rows.flatMap(r=>flows(r.a)),rows[0].updated,sum('v'));
 else if(rows.length&&rows.every(r=>Number.isFinite(r.rate))){const base=rows.reduce((n,r)=>n+capital(r.a,r.updated),0);rate=rows.reduce((n,r)=>n+r.rate*capital(r.a,r.updated),0)/base}
 return {p:sum('p'),v:sum('v'),cash:sum('cash'),rate,gain:sum('gain'),mixed:dates.size>1}}
-function comparePeriod(a,start,end){
- if(a.start>start)return {reason:'Aplicação começou em '+fmt(a.start)};
- const snap=d=>{const row=a.rows.find(r=>r.d===d);return row?{value:net(a,row),estimated:row.k==='gross'}:d===a.start?{value:capital(a,d)}:null};
- const first=snap(start),last=snap(end);
- if(!first||!last)return {reason:'Falta saldo líquido de '+[!first&&fmt(start),!last&&fmt(end)].filter(Boolean).join(' e ')};
- const added=flows(a).filter(f=>f.d>start&&f.d<=end);
- const rate=rateOf([{d:start,b:first.value},...added],end,last.value);
- if(!Number.isFinite(rate))return {reason:'Sem base suficiente para a taxa'};
- return {rate,per1000:1000*Math.expm1(Math.log1p(rate)*days(start,end)/monthDays),estimated:first.estimated||last.estimated}
+function balanceAt(a,d){
+ const exact=a.rows.find(r=>r.d===d);
+ if(exact)return {value:net(a,exact),estimated:exact.k==='gross'};
+ if(d===a.start)return {value:capital(a,d),estimated:false};
+ if(d<a.start)return null;
+ const prev=a.rows.filter(r=>r.d<d).at(-1),next=a.rows.find(r=>r.d>d);
+ if(!next)return null;
+ const begin=prev?.d||a.start,opening=prev?net(a,prev):capital(a,begin);
+ const amounts=[{d:begin,b:opening},...flows(a).filter(f=>f.d>begin&&f.d<=next.d)];
+ const rate=rateOf(amounts,next.d,net(a,next));
+ if(!Number.isFinite(rate)||rate<=-1)return null;
+ const value=amounts.filter(f=>f.d<=d).reduce((v,f)=>v+f.b*Math.pow(1+rate,days(f.d,d)/monthDays),0);
+ return {value,estimated:true}
 }
-let chosenDates=[];
+function comparePeriod(a,from,to){
+ const first=balanceAt(a,from),last=balanceAt(a,to);
+ if(!first||!last)return null;
+ const rate=rateOf([{d:from,b:first.value},...flows(a).filter(f=>f.d>from&&f.d<=to)],to,last.value);
+ if(!Number.isFinite(rate))return null;
+ return {rate,total:Math.pow(1+rate,days(from,to)/monthDays)-1,estimated:first.estimated||last.estimated}
+}
 function comparePanel(box,rows){
  box.style.gridColumn='1 / -1';
- node('small','Compare o ganho líquido equivalente para R$ 1.000 aplicados durante as mesmas datas. A taxa considera o dia de cada aporte.',box);
- const controls=node('aside','',box),dates=rows.map(r=>r.updated).sort(),end=dates.at(-1);
- const start=rows.map(r=>r.a.start).sort().at(-1);
- const fields=['De','Até'].map((l,i)=>{const inp=node('input','',node('label',l,controls));inp.type='date';inp.max=today();inp.value=chosenDates[i]||[start,end][i];return inp});
- const output=node('div','',box);
- function update(){
- const [from,to]=fields.map(f=>f.value);output.replaceChildren();
- if(!from||!to||from>=to||to>today()){node('p','Escolha um intervalo válido até hoje.',output);return}
- const list=rows.map(r=>({...comparePeriod(r.a,from,to),name:r.name,bank:r.bank}));
- const eligible=list.filter(r=>!r.reason).sort((a,b)=>b.rate-a.rate);
- if(eligible.length<2)node('small','São necessários dois ativos com saldos nas datas escolhidas para comparar.',output);
- eligible.forEach(r=>{const p=node('p','',output);node('span',r.name+' · '+r.bank,p);node('b',pct(r.rate)+' ao mês · '+money(r.per1000)+' por R$ 1.000 no período'+(r.estimated?' (estimativa)':''),p)});
- list.filter(r=>r.reason).forEach(r=>node('small',r.name+' · '+r.reason,output))
+ const active=rows.filter(r=>r.a.start<r.updated);
+ const pending=rows.filter(r=>r.a.start>=r.updated);
+ pending.forEach(r=>node('small',r.name+' · aguardando o primeiro saldo após o aporte.',box));
+ if(!active.length)return;
+ const from=active.map(r=>r.a.start).sort().at(-1),to=active.map(r=>r.updated).sort()[0];
+ if(from>=to){node('p','Os históricos dos ativos não cobrem um período comum.',box);return}
+ node('small','Período comum automático: '+fmt(from)+' a '+fmt(to)+' · '+days(from,to)+' dias.',box);
+ const ranking=active.map(r=>({...r,result:comparePeriod(r.a,from,to)})).sort((a,b)=>(b.result?.rate??-Infinity)-(a.result?.rate??-Infinity));
+ for(const r of ranking){
+ const line=node('p','',box);node('span',r.name+' · '+r.bank,line);
+ if(!r.result){node('b','Sem base para cálculo',line);continue}
+ const v=r.result;node('b',pct(v.rate)+' líquido/mês · '+pct(v.total)+' no período · '+(v.estimated?'Estimado':'Medido'),line)
  }
- fields.forEach(f=>f.onchange=()=>{chosenDates=fields.map(x=>x.value);update()});update()
+ if(ranking.some(r=>r.result?.estimated))node('small','Estimado: usa saldos líquidos estimados ou, entre dois registros, assume rendimento composto uniforme, considerando cada aporte na data em que ocorreu. A ordem pode mudar com os saldos efetivos.',box)
 }
 function analysis(root,rows,t){
  root.className='grid';
  function panel(title){const box=node('section','',root);box.className='insight';node('h2',title,box);return box}
  function line(box,label,value){const p=node('p','',box);node('span',label,p);node('b',value,p)}
- comparePanel(panel('Comparar no mesmo período'),rows);
+ comparePanel(panel('Comparação automática de rentabilidade'),rows);
  const liquid=panel('Liquidez da carteira'),groups=['Diária','Data certa','Não informada'].map(k=>rows.filter(r=>(r.a.liquidity||'Não informada')===k).reduce((n,r)=>n+r.v,0));
  node('b',money(groups[0])+' com liquidez diária',liquid).className='lead';
  const strip=node('div','',liquid);strip.className='split';
