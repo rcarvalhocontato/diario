@@ -185,6 +185,11 @@
   .backup-block{background:var(--bg); border-radius:12px; padding:14px; margin-bottom:12px;}
   .backup-block h3{margin:0 0 5px; font-size:14px;}
   .backup-block p{margin:0 0 10px; font-size:12.5px; color:var(--muted); line-height:1.5;}
+  #photoBatchProgress{width:100%; height:10px; margin-top:12px; accent-color:var(--orange-deep);}
+  #photoBatchStatus:not(:empty), #photoRefHelp, #photoBatchDetails{margin:10px 0 0;}
+  #photoBatchDetails{font-size:12.5px; color:var(--muted);}
+  #photoBatchIssues{max-height:9rem; overflow:auto; overflow-wrap:anywhere; padding-left:20px;}
+  .backup-block button:disabled{opacity:.55; cursor:wait;}
   textarea.json-box{width:100%; min-height:80px; background:#fff; border:1px solid var(--line); border-radius:8px; padding:8px; font-size:10.5px; font-family:monospace;}
   .btn{padding:11px; border-radius:10px; border:none; font-weight:700; font-size:14px; cursor:pointer; width:100%;}
   .btn-primary{background:linear-gradient(160deg,var(--orange),var(--orange-deep)); color:#fff;}
@@ -374,6 +379,23 @@
       <input type="file" accept="application/json" id="fileImport" style="display:none;">
     </div>
     <div class="backup-block">
+      <h3>Importar fotos da coleção</h3>
+      <p>Selecione os JPGs com os nomes originais do XML. O diário preenche os espaços de foto vazios em cada ficha.</p>
+      <button class="btn btn-ghost" id="btnImportPhotos" type="button">Selecionar fotos</button>
+      <input type="file" id="fileImportPhotos" accept=".jpg,.jpeg,image/*" multiple hidden>
+      <div id="photoRefHelp" hidden>
+        <p>Algumas fichas perderam os nomes das fotos em uma edição anterior. Use o JSON da conversão para recuperar esses nomes.</p>
+        <button class="btn btn-ghost" id="btnPhotoRefs" type="button">Selecionar JSON de referência</button>
+        <input type="file" id="filePhotoRefs" accept=".json,application/json" hidden>
+      </div>
+      <progress id="photoBatchProgress" aria-label="Progresso da importação de fotos" hidden></progress>
+      <p id="photoBatchStatus" role="status" aria-live="polite"></p>
+      <details id="photoBatchDetails" hidden>
+        <summary>Ver arquivos pendentes</summary>
+        <ul id="photoBatchIssues"></ul>
+      </details>
+    </div>
+    <div class="backup-block">
       <h3>Alternativa: copiar/colar</h3>
       <textarea class="json-box" id="jsonBox" placeholder="Cole aqui um backup para restaurar…"></textarea>
       <div style="display:flex; gap:8px; margin-top:8px;">
@@ -523,6 +545,9 @@
   async function saveBeers(){
     try{ await idbSet(STORAGE_KEY, JSON.stringify(beers)); }
     catch(e){ toast('Não foi possível salvar: '+(e&&e.message?e.message:'armazenamento indisponível')); }
+    markCollectionChanged();
+  }
+  function markCollectionChanged(){
     try{
       const n = parseInt(localStorage.getItem(ENTRIES_SINCE_BACKUP_KEY)||'0',10) + 1;
       localStorage.setItem(ENTRIES_SINCE_BACKUP_KEY, String(n));
@@ -559,7 +584,7 @@
     emptyState.style.display='none';
     grid.innerHTML = filtered.map(b => `
       <div class="card" data-id="${b.id}">
-        ${b.photo ? `<img class="card-photo" src="${b.photo}">` : `<div class="card-photo-ph">🍺</div>`}
+        ${b.photo ? `<img class="card-photo" loading="lazy" decoding="async" src="${b.photo}">` : `<div class="card-photo-ph">🍺</div>`}
         <div class="card-info">
           <p class="card-name">${escapeHtml(b.name)}</p>
           <div class="card-date">${formatDate(b.date)}</div>
@@ -598,22 +623,26 @@
     if(prev) prev.classList.add('open');
   }
 
-  function resizeImage(file, maxDim, quality){
-    return new Promise((resolve,reject)=>{
-      const reader = new FileReader();
-      reader.onload = e => {
-        const img = new Image();
-        img.onload = () => {
-          let w=img.width, h=img.height;
-          if(w>h && w>maxDim){ h=Math.round(h*maxDim/w); w=maxDim; } else if(h>=w && h>maxDim){ w=Math.round(w*maxDim/h); h=maxDim; }
-          const canvas=document.createElement('canvas'); canvas.width=w; canvas.height=h;
-          canvas.getContext('2d').drawImage(img,0,0,w,h);
-          resolve(canvas.toDataURL('image/jpeg', quality));
-        };
-        img.onerror=reject; img.src=e.target.result;
-      };
-      reader.onerror=reject; reader.readAsDataURL(file);
-    });
+  async function resizeImage(file, maxDim, quality){
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    const canvas = document.createElement('canvas');
+    try{
+      await new Promise((resolve,reject)=>{
+        img.onload=resolve; img.onerror=reject; img.src=url;
+      });
+      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+      const result = canvas.toDataURL('image/jpeg', quality);
+      if(!result.startsWith('data:image/jpeg;base64,')) throw new Error('Falha ao preparar a foto.');
+      return result;
+    }finally{
+      img.onload=null; img.onerror=null;
+      URL.revokeObjectURL(url);
+      canvas.width=0; canvas.height=0;
+    }
   }
 
   // ---- history picker ("+" buttons): recent values + full list, matching the original app ----
@@ -849,7 +878,7 @@
       photo: photo1, photo2: photo2
     };
     const idx = beers.findIndex(b=>b.id===id);
-    if(idx>=0) beers[idx]=beer; else beers.push(beer);
+    if(idx>=0) beers[idx]={...beers[idx], ...beer}; else beers.push(beer);
     await saveBeers();
     render();
     const wasEditingDetailBeer = (detailId === id);
@@ -906,7 +935,7 @@
       if(relatedEl && related.length){
         relatedEl.innerHTML = related.map(r=>`
           <div class="drill-row" data-id="${r.id}">
-            ${r.photo?`<img src="${r.photo}">`:`<div class="ph">🍺</div>`}
+            ${r.photo?`<img loading="lazy" decoding="async" src="${r.photo}">`:`<div class="ph">🍺</div>`}
             <div style="flex:1;"><div class="nm">${escapeHtml(r.name)}</div><div class="dt">${formatDate(r.date)}</div></div>
             ${starsRow(r.rating,12)}
           </div>`).join('');
@@ -1031,7 +1060,7 @@
     document.getElementById('drillTitle').textContent = `${title} (${list.length})`;
     document.getElementById('drillList').innerHTML = list.map(b=>`
       <div class="drill-row" data-id="${b.id}">
-        ${b.photo?`<img src="${b.photo}">`:`<div class="ph">🍺</div>`}
+        ${b.photo?`<img loading="lazy" decoding="async" src="${b.photo}">`:`<div class="ph">🍺</div>`}
         <div style="flex:1;"><div class="nm">${escapeHtml(b.name)}</div><div class="dt">${formatDate(b.date)}${b.brewery?' · '+escapeHtml(b.brewery):''}</div></div>
         ${starsRow(b.rating,12)}
       </div>`).join('');
@@ -1330,9 +1359,191 @@
 
   // ---- backup sheet ----
   const backupOverlay = document.getElementById('backupOverlay');
-  function openBackup(){ backupOverlay.classList.add('open'); }
-  document.getElementById('btnCloseBackup').addEventListener('click', ()=>backupOverlay.classList.remove('open'));
-  backupOverlay.addEventListener('click', e=>{ if(e.target===backupOverlay) backupOverlay.classList.remove('open'); });
+  const photoFiles = document.getElementById('fileImportPhotos');
+  const photoRefFile = document.getElementById('filePhotoRefs');
+  const photoRefBackup = new Map();
+  const photoStatus = document.getElementById('photoBatchStatus');
+  const photoProgress = document.getElementById('photoBatchProgress');
+  const photoSlots = [['image1','photo'],['image2','photo2']];
+  let photoImportBusy = false;
+
+  function refreshPhotoRefHelp(){
+    const missing = beers.some(b=>String(b.id).startsWith('beersdb-') && !b.sourceXml?.image1 && !photoRefBackup.get(b.id)?.image1);
+    document.getElementById('photoRefHelp').hidden = !missing;
+  }
+  function openBackup(){ refreshPhotoRefHelp(); backupOverlay.classList.add('open'); }
+  function closeBackup(){ if(!photoImportBusy) backupOverlay.classList.remove('open'); }
+  document.getElementById('btnCloseBackup').addEventListener('click', closeBackup);
+  backupOverlay.addEventListener('click', e=>{ if(e.target===backupOverlay) closeBackup(); });
+
+  function setPhotoImportBusy(busy){
+    photoImportBusy = busy;
+    backupOverlay.querySelectorAll('button, input[type="file"]').forEach(el=>{ el.disabled=busy; });
+  }
+
+  function photoFileName(value){
+    if(typeof value!=='string') return '';
+    return value.replace(/\\/g,'/').split('/').pop().trim().normalize('NFC').toLowerCase().replace(/\.jpeg$/, '.jpg');
+  }
+
+  function photoTargets(){
+    const targets = new Map();
+    for(const beer of beers){
+      const original = beer.sourceXml || {};
+      const backup = photoRefBackup.get(beer.id) || {};
+      const references = {image1:original.image1||backup.image1, image2:original.image2||backup.image2};
+      for(const [key,slot] of photoSlots){
+        const name = photoFileName(references[key]);
+        if(!name) continue;
+        const target = {id:beer.id, key, slot, name, references, filled:!!beer[slot]};
+        targets.set(name, targets.has(name) ? null : target);
+      }
+    }
+    return targets;
+  }
+
+  function showPhotoIssues(issues){
+    const container = document.getElementById('photoBatchIssues');
+    const details = document.getElementById('photoBatchDetails');
+    container.textContent = '';
+    for(const text of issues){
+      const item = document.createElement('li');
+      item.textContent=text; container.appendChild(item);
+    }
+    details.open=false; details.hidden=!issues.length;
+  }
+
+  // Merge only empty photo slots into the latest stored records in one transaction.
+  async function savePhotoBatch(batch){
+    const db = await idbOpen();
+    try{
+      return await new Promise((resolve,reject)=>{
+        const tx = db.transaction(DB_STORE,'readwrite');
+        const store = tx.objectStore(DB_STORE);
+        const request = store.get(STORAGE_KEY);
+        let rows, cause, saved=0, filled=0;
+        const issues=[];
+        tx.oncomplete=()=>resolve({rows,saved,filled,issues});
+        tx.onerror=e=>{ cause=cause || e.target.error; };
+        tx.onabort=()=>reject(cause || tx.error || new Error('Falha ao salvar o lote.'));
+        request.onsuccess=()=>{
+          try{
+            rows = request.result==null ? beers.map(b=>({...b})) : JSON.parse(request.result);
+            const byId=new Map(rows.map(b=>[b.id,b]));
+            for(const photo of batch){
+              const beer=byId.get(photo.id);
+              const ref=beer?.sourceXml?.[photo.key];
+              if(!beer || (ref && photoFileName(ref)!==photo.name)){
+                issues.push(photo.filename+' — ficha ou referência alterada');
+              }else if(beer[photo.slot]){
+                filled++;
+              }else{
+                beer[photo.slot]=photo.data;
+                if(!ref) beer.sourceXml={...photo.references,...beer.sourceXml,[photo.key]:photo.references[photo.key]};
+                saved++;
+              }
+            }
+            if(saved) store.put(JSON.stringify(rows),STORAGE_KEY);
+          }catch(err){ cause=err; tx.abort(); }
+        };
+      });
+    }finally{ db.close(); }
+  }
+
+  document.getElementById('btnPhotoRefs').addEventListener('click', ()=>photoRefFile.click());
+  photoRefFile.addEventListener('change', async ()=>{
+    const file=photoRefFile.files[0];
+    photoRefFile.value='';
+    if(!file || photoImportBusy) return;
+    setPhotoImportBusy(true);
+    try{
+      await initialLoad;
+      const data=JSON.parse(await file.text());
+      const rows=Array.isArray(data) ? data : data.beers;
+      if(!Array.isArray(rows)) throw new Error();
+      const ids=new Set(beers.map(b=>b.id));
+      let found=0;
+      for(const beer of rows){
+        if(!beer || !ids.has(beer.id) || !photoFileName(beer.sourceXml?.image1)) continue;
+        photoRefBackup.set(beer.id,{image1:beer.sourceXml.image1,image2:beer.sourceXml.image2});
+        found++;
+      }
+      photoStatus.textContent=found ? 'Nomes recuperados. Agora selecione as fotos.' : 'Este JSON não contém nomes de fotos para as cervejas da coleção.';
+      refreshPhotoRefHelp();
+    }catch(err){ photoStatus.textContent='Não foi possível ler o JSON de referência.'; }
+    finally{ setPhotoImportBusy(false); }
+  });
+
+  document.getElementById('btnImportPhotos').addEventListener('click', ()=>photoFiles.click());
+  photoFiles.addEventListener('change', async ()=>{
+    const files=Array.from(photoFiles.files);
+    photoFiles.value='';
+    if(!files.length || photoImportBusy) return;
+    setPhotoImportBusy(true);
+    showPhotoIssues([]);
+    let saved=0, filled=0, processed=0;
+    const pending=[], issues=[];
+    async function commit(){
+      if(!pending.length) return;
+      const result=await savePhotoBatch(pending);
+      beers=result.rows;
+      if(!saved && result.saved) markCollectionChanged();
+      saved+=result.saved; filled+=result.filled; issues.push(...result.issues);
+      pending.length=0;
+    }
+    try{
+      await initialLoad;
+      const targets=photoTargets();
+      if(!targets.size){
+        if(!beers.length) photoStatus.textContent='Importe primeiro o backup das cervejas e depois selecione as fotos.';
+        else if(!document.getElementById('photoRefHelp').hidden) photoStatus.textContent='Selecione o JSON de referência para recuperar os nomes das fotos.';
+        else photoStatus.textContent='As fichas desta coleção não têm nomes de fotos do XML. Adicione as fotos na tela de edição de cada cerveja.';
+        return;
+      }
+      const occurrences=new Map();
+      for(const file of files){
+        const name=photoFileName(file.name);
+        occurrences.set(name,(occurrences.get(name)||0)+1);
+      }
+      photoProgress.max=files.length; photoProgress.value=0; photoProgress.hidden=false;
+      photoStatus.textContent='Carregando as fotos…';
+      for(const file of files){
+        const name=photoFileName(file.name);
+        const target=targets.get(name);
+        if(occurrences.get(name)>1){
+          issues.push(file.name+' — nome repetido na seleção');
+        }else if(target===undefined){
+          issues.push(file.name+' — sem correspondência na coleção');
+        }else if(target===null){
+          issues.push(file.name+' — nome associado a mais de um espaço de foto');
+        }else if(target.filled){
+          filled++;
+        }else{
+          try{
+            const data=await resizeImage(file,800,0.7);
+            pending.push({...target,filename:file.name,data});
+          }catch(err){ issues.push(file.name+' — imagem ilegível'); }
+        }
+        processed++;
+        photoProgress.value=processed;
+        if(pending.length>=40) await commit();
+      }
+      await commit();
+      const parts=[saved===1 ? '1 foto salva' : saved+' fotos salvas'];
+      if(filled) parts.push(filled===1 ? '1 espaço já preenchido' : filled+' espaços já preenchidos');
+      if(issues.length) parts.push(issues.length===1 ? '1 arquivo pendente' : issues.length+' arquivos pendentes');
+      photoStatus.textContent=parts.join(' · ')+'.';
+    }catch(err){
+      for(const item of pending) issues.push(item.filename+' — aguardando gravação');
+      for(const file of files.slice(processed)) issues.push(file.name+' — aguardando importação');
+      const error=err?.name==='QuotaExceededError' ? 'O espaço disponível para o diário acabou.' : 'A importação foi interrompida.';
+      photoStatus.textContent=error+' Fotos salvas neste lote: '+saved+'. Você pode selecionar as fotos outra vez para continuar.';
+    }finally{
+      showPhotoIssues(issues);
+      photoProgress.hidden=true; setPhotoImportBusy(false); refreshPhotoRefHelp();
+      if(saved) render();
+    }
+  });
 
   function markBackedUp(){
     try{
@@ -1400,7 +1611,7 @@
     toast(parts.length ? parts.join(', ')+'.' : 'Nada para importar.');
   }
 
-  loadBeers();
+  const initialLoad = loadBeers().then(refreshPhotoRefHelp);
 })();
 </script>
 </body>
